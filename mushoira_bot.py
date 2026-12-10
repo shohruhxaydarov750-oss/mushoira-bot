@@ -331,11 +331,23 @@ def cast_vote(user_id: int, coordinator_id: int) -> tuple[bool, str]:
 
 def get_leaderboard() -> tuple[list[dict[str, Any]], int]:
     coords = get_coordinators(active_only=True)
-    votes_res = supabase.table("votes").select("coordinator_id").execute()
     counts: dict[int, int] = {}
-    for v in votes_res.data:
-        cid = v["coordinator_id"]
-        counts[cid] = counts.get(cid, 0) + 1
+    offset = 0
+    batch_size = 1000
+    while True:
+        votes_res = (
+            supabase.table("votes")
+            .select("coordinator_id")
+            .range(offset, offset + batch_size - 1)
+            .execute()
+        )
+        data = votes_res.data or []
+        for v in data:
+            cid = v["coordinator_id"]
+            counts[cid] = counts.get(cid, 0) + 1
+        if len(data) < batch_size:
+            break
+        offset += batch_size
 
     rows = []
     for c in coords:
