@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import socket
 import sys
+import time
 from datetime import datetime
 from typing import Any, Optional
 
@@ -59,6 +60,28 @@ SUPABASE_KEY = os.getenv("SUPABASE_KEY", "").strip()
 PORT = int(os.getenv("PORT", "8080"))
 
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
+
+# ==================== TEZKOR KESH (CACHE) ====================
+_CACHE_TTL = 60.0
+_cache: dict[str, tuple[float, Any]] = {}
+_known_users: set[int] = set()
+
+
+def _cache_get(key: str) -> Any:
+    item = _cache.get(key)
+    if item and (time.monotonic() - item[0]) < _CACHE_TTL:
+        return item[1]
+    return None
+
+
+def _cache_set(key: str, val: Any) -> Any:
+    _cache[key] = (time.monotonic(), val)
+    return val
+
+
+def _cache_del(*keys: str) -> None:
+    for k in keys:
+        _cache.pop(k, None)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -114,6 +137,8 @@ def is_sub_exempt(user_id: int, username: Optional[str] = None) -> bool:
 
 
 def upsert_user(user_id: int, full_name: str, username: Optional[str]) -> None:
+    if user_id in _known_users:
+        return
     supabase.table("users").upsert(
         {
             "user_id": user_id,
@@ -123,6 +148,7 @@ def upsert_user(user_id: int, full_name: str, username: Optional[str]) -> None:
         },
         on_conflict="user_id",
     ).execute()
+    _known_users.add(user_id)
 
 
 def get_all_user_ids() -> list[int]:
@@ -131,8 +157,12 @@ def get_all_user_ids() -> list[int]:
 
 
 def get_setting(key: str, default: str = "") -> str:
-    res = supabase.table("settings").select("value").eq("key", key).execute()
-    return res.data[0]["value"] if res.data else default
+    settings_map = _cache_get("settings")
+    if settings_map is None:
+        res = supabase.table("settings").select("key, value").execute()
+        settings_map = {r["key"]: r["value"] for r in res.data}
+        _cache_set("settings", settings_map)
+    return settings_map.get(key, default)
 
 
 def set_setting(key: str, value: str) -> None:
@@ -140,11 +170,15 @@ def set_setting(key: str, value: str) -> None:
         {"key": key, "value": value},
         on_conflict="key",
     ).execute()
+    _cache_del("settings")
 
 
 def get_channels() -> list[dict[str, Any]]:
+    cached = _cache_get("channels")
+    if cached is not None:
+        return cached
     res = supabase.table("channels").select("*").order("id").execute()
-    return res.data
+    return _cache_set("channels", res.data)
 
 
 def add_channel(chat_ref: str, title: str, invite_link: str) -> None:
@@ -152,22 +186,30 @@ def add_channel(chat_ref: str, title: str, invite_link: str) -> None:
         {"chat_ref": chat_ref, "title": title, "invite_link": invite_link},
         on_conflict="chat_ref",
     ).execute()
+    _cache_del("channels")
 
 
 def remove_channel(channel_id: int) -> None:
     supabase.table("channels").delete().eq("id", channel_id).execute()
+    _cache_del("channels")
 
 
 def get_coordinators(active_only: bool = True) -> list[dict[str, Any]]:
+    cache_key = "coords_active" if active_only else "coords_all"
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return cached
     q = supabase.table("coordinators").select("*")
     if active_only:
         q = q.eq("is_active", 1)
-    return q.order("id").execute().data
+    return _cache_set(cache_key, q.order("id").execute().data)
 
 
 def get_coordinator(coord_id: int) -> Optional[dict[str, Any]]:
-    res = supabase.table("coordinators").select("*").eq("id", coord_id).execute()
-    return res.data[0] if res.data else None
+    for c in get_coordinators(active_only=False):
+        if c["id"] == coord_id:
+            return c
+    return None
 
 
 def get_coordinator_votes(coord_id: int) -> int:
@@ -188,6 +230,7 @@ def add_bonus_votes(coord_id: int, delta: int) -> int:
     current = coord.get("bonus_votes", 0) if coord else 0
     new_val = max(0, current + delta)
     supabase.table("coordinators").update({"bonus_votes": new_val}).eq("id", coord_id).execute()
+    _cache_del("coords_active", "coords_all")
     return new_val
 
 
@@ -201,16 +244,19 @@ def add_coordinator(name: str, bio: str, photo_file_id: str = "") -> None:
             "created_at": datetime.now().isoformat(timespec="seconds"),
         }
     ).execute()
+    _cache_del("coords_active", "coords_all")
 
 
 def update_coordinator_field(coord_id: int, field: str, value: str | int) -> None:
     if field not in {"name", "bio", "photo_file_id", "is_active"}:
         raise ValueError("Ruxsat etilmagan ustun")
     supabase.table("coordinators").update({field: value}).eq("id", coord_id).execute()
+    _cache_del("coords_active", "coords_all")
 
 
 def delete_coordinator(coord_id: int) -> None:
     supabase.table("coordinators").delete().eq("id", coord_id).execute()
+    _cache_del("coords_active", "coords_all")
 
 
 def get_user_vote(user_id: int) -> Optional[dict[str, Any]]:
@@ -258,6 +304,7 @@ def remove_user_vote(user_id: int) -> int:
 def reset_all_votes() -> int:
     res = supabase.table("votes").delete().neq("user_id", -1).execute()
     supabase.table("coordinators").update({"bonus_votes": 0}).neq("id", -1).execute()
+    _cache_del("coords_active", "coords_all")
     return len(res.data)
 
 
@@ -903,8 +950,11 @@ async def cb_noop(callback: CallbackQuery) -> None:
 
 # ==================== ADMIN HANDLERLARI ====================
 def get_admin_ids() -> set[int]:
+    cached = _cache_get("admins")
+    if cached is not None:
+        return cached
     res = supabase.table("admins").select("user_id").execute()
-    return {r["user_id"] for r in res.data} | SUPER_ADMIN_IDS
+    return _cache_set("admins", {r["user_id"] for r in res.data} | SUPER_ADMIN_IDS)
 
 
 def add_admin_db(user_id: int, added_by: int) -> None:
@@ -917,12 +967,14 @@ def add_admin_db(user_id: int, added_by: int) -> None:
         on_conflict="user_id",
         ignore_duplicates=True,
     ).execute()
+    _cache_del("admins")
 
 
 def remove_admin_db(user_id: int) -> bool:
     if user_id in SUPER_ADMIN_IDS:
         return False
     res = supabase.table("admins").delete().eq("user_id", user_id).execute()
+    _cache_del("admins")
     return len(res.data) > 0
 
 
