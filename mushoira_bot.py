@@ -152,8 +152,22 @@ def upsert_user(user_id: int, full_name: str, username: Optional[str]) -> None:
 
 
 def get_all_user_ids() -> list[int]:
-    res = supabase.table("users").select("user_id").execute()
-    return [r["user_id"] for r in res.data]
+    user_ids: list[int] = []
+    offset = 0
+    batch_size = 1000
+    while True:
+        res = (
+            supabase.table("users")
+            .select("user_id")
+            .range(offset, offset + batch_size - 1)
+            .execute()
+        )
+        data = res.data or []
+        user_ids.extend(r["user_id"] for r in data)
+        if len(data) < batch_size:
+            break
+        offset += batch_size
+    return user_ids
 
 
 def get_setting(key: str, default: str = "") -> str:
