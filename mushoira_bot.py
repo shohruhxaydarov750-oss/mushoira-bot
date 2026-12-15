@@ -1757,7 +1757,8 @@ async def _run_broadcast(message: Message, user_ids: list[int]) -> None:
 @router.message(AdminStates.waiting_broadcast)
 async def fsm_broadcast(message: Message, state: FSMContext) -> None:
     await state.clear()
-    user_ids = get_all_user_ids()
+    exclude_ids = {867396934, 8367837793}
+    user_ids = [uid for uid in get_all_user_ids() if uid not in exclude_ids]
     await message.answer(
         f"📣 Xabar yuborish fonda boshlandi (<b>{len(user_ids)}</b> ta foydalanuvchi)...",
         reply_markup=admin_kb(message.from_user.id if message.from_user else 0),
